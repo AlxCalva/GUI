@@ -60,6 +60,15 @@ QToolButton#ComponentButton:checked {   /* modo flecha activo = hundido */
     border-bottom-color: #9DBDF6;
 }
 
+/* ---- Barra lateral desplazable ---- */
+QScrollArea#SidebarScroll, QWidget#SidebarInner { background: transparent; }
+QScrollArea#SidebarScroll QScrollBar:vertical { width: 8px; background: #9A9A9A; margin: 0; }
+QScrollArea#SidebarScroll QScrollBar::handle:vertical {
+    background: #6F8FC8; min-height: 24px; border-radius: 3px;
+}
+QScrollArea#SidebarScroll QScrollBar::add-line:vertical,
+QScrollArea#SidebarScroll QScrollBar::sub-line:vertical { height: 0; }
+
 /* ---- Cabecera y área de trabajo ---- */
 QLabel#ProjectTitle {
     color: #2A2A2A;

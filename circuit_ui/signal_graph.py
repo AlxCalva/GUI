@@ -1,11 +1,5 @@
-"""Reglas de conexión y simulación en tiempo discreto del diagrama de señales. Python puro (sin Qt).
-
-El editor construye una «foto» del diagrama (nodos + aristas dirigidas) y este módulo
-decide si una conexión es válida y calcula la salida de cada bloque, muestra a muestra
-(n = 0, 1, 2…). Así los lazos de realimentación funcionan: basta con que pasen por un
-integrador digital (que solo depende de muestras pasadas).
-"""
-import math
+"""Reglas del diagrama: tipos de bloque, parámetros, conexiones válidas y estructura.
+Python puro (sin Qt). El cálculo vive en simulation.py."""
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -15,11 +9,21 @@ MAX_DIGITS = 3
 MIN_VALUE = 0
 MAX_VALUE = 10 ** MAX_DIGITS - 1  # 999
 
-MAX_WAVE_VALUE = 999.0            # límite de los parámetros de seno / coseno
-SAMPLES = 16                      # muestras que se simulan: n = 0 … SAMPLES-1
+FIR_WINDOWS = (("hamming", "Hamming"), ("hann", "Hann"), ("blackman", "Blackman"), ("rect", "Rectangular"))
 
-# Seno / coseno estándar: x[n] = A·sin(ω·n + φ) + C  con A=1, ω=1, φ=0, C=0.
-WAVE_DEFAULTS = {"amplitude": 1.0, "frequency": 1.0, "phase": 0.0, "offset": 0.0}
+
+@dataclass(frozen=True)
+class Field:
+    """Un parámetro editable de un bloque (se muestra en el diálogo de valores)."""
+    key: str
+    label: str
+    default: object
+    lo: float = -999.0
+    hi: float = 999.0
+    decimals: int = 3
+    step: float = 0.1
+    choices: tuple = ()          # ((valor, etiqueta), …) -> lista desplegable
+    is_text: bool = False        # campo de texto (expresión)
 
 
 @dataclass(frozen=True)
@@ -28,19 +32,55 @@ class KindRules:
     min_inputs: int
     max_inputs: Optional[int]              # None = ilimitadas; 0 = no admite flechas entrantes
     default_value: Optional[int] = None    # valor entero configurable (constante / factor)
-    default_params: Optional[dict] = None  # parámetros reales configurables (seno / coseno)
+    fields: tuple = ()                     # parámetros reales configurables
     is_source: bool = False                # genera señal sin entradas
-    is_delay: bool = False                 # su salida en n depende solo de entradas en n-1
+    is_delay: bool = False                 # su salida no depende de su entrada en el mismo instante
+    clocked: bool = False                  # se actualiza solo en los flancos del reloj de muestreo
+    dynamic: bool = False                  # integrador de tiempo continuo (tiene estado continuo)
 
+
+_AMP = Field("amplitude", "Amplitud (A)", 1.0)
+_OFFSET = Field("offset", "Desplazamiento vertical (C)", 0.0)
+_DELAY = Field("delay", "Retardo (s)", 0.0, 0.0, 1e6, 4, 0.01)
+_FREQ = Field("frequency", "Frecuencia (f, Hz)", 1.0, 0.0, 1e6, 3, 0.1)
+_WAVE = (_AMP, _FREQ, Field("phase", "Fase (φ, rad)", 0.0), _OFFSET)
+_BITS = Field("bits", "Resolución (bits)", 8.0, 1.0, 24.0, 0, 1.0)
+_VREF = Field("vref", "Tensión de referencia (Vref)", 1.0, 0.001, 999.0)
 
 RULES: dict[str, KindRules] = {
-    "circle": KindRules("Señal", 0, 0, default_value=0, is_source=True),           # constante
-    "sin": KindRules("Seno", 0, 0, default_params=WAVE_DEFAULTS, is_source=True),
-    "cos": KindRules("Coseno", 0, 0, default_params=WAVE_DEFAULTS, is_source=True),
-    "gain": KindRules("Multiplicación", 1, 1, default_value=1),                    # triángulo
-    "sum": KindRules("Suma", 1, None),                                             # n entradas
-    "convolution": KindRules("Convolución", 2, 2),                                 # dos entradas
-    "integrator": KindRules("Integrador", 1, 1, is_delay=True),                    # z⁻¹/(1−z⁻¹)
+    # --- Fuentes (no admiten flechas entrantes) ---
+    "circle": KindRules("Señal", 0, 0, default_value=0, is_source=True),            # constante
+    "sin": KindRules("Seno", 0, 0, fields=_WAVE, is_source=True),
+    "cos": KindRules("Coseno", 0, 0, fields=_WAVE, is_source=True),
+    "pulse": KindRules("Pulso", 0, 0, is_source=True, fields=(
+        _AMP, _FREQ, Field("duty", "Ciclo de trabajo (%)", 50.0, 0.0, 100.0, 1, 1.0), _DELAY, _OFFSET)),
+    "step": KindRules("Escalón", 0, 0, fields=(_AMP, _DELAY, _OFFSET), is_source=True),
+    "ramp": KindRules("Rampa", 0, 0, is_source=True, fields=(
+        Field("slope", "Pendiente (unidades/s)", 1.0), _DELAY, _OFFSET)),
+    "impulse": KindRules("Impulso", 0, 0, fields=(_AMP, _DELAY), is_source=True),   # una muestra de ancho
+    "noise": KindRules("Ruido", 0, 0, is_source=True, fields=(
+        Field("amplitude", "Desviación estándar (σ)", 0.1, 0.0, 999.0), _OFFSET,
+        Field("seed", "Semilla", 0.0, 0.0, 999999.0, 0, 1.0))),
+    # --- Operaciones ---
+    "gain": KindRules("Multiplicación", 1, 1, fields=(                               # triángulo
+        Field("expr", "Ganancia (número o expresión)", "1", is_text=True),)),
+    "sum": KindRules("Suma", 1, None),                       # el signo (+/−) va en cada flecha de entrada
+    "convolution": KindRules("Convolución", 2, 2, clocked=True),
+    "integrator": KindRules("Integrador", 1, 1, is_delay=True, clocked=True),        # z⁻¹/(1−z⁻¹)
+    "integrator_ct": KindRules("Integrador continuo", 1, 1, is_delay=True, dynamic=True, fields=(
+        Field("k", "Ganancia K  (H(s) = K/s)", 1.0, 0.001, 1e6, 3, 1.0),)),
+    # --- Conversores ---
+    "quantizer": KindRules("Cuantizador", 1, 1, clocked=True, fields=(
+        Field("level", "Nivel de salida (±)", 1.0, 0.001, 999.0),)),
+    "adc": KindRules("ADC", 1, 1, clocked=True, fields=(_BITS, _VREF)),
+    "dac": KindRules("DAC", 1, 1, fields=(
+        _BITS, _VREF, Field("gain", "Ganancia", 1.0, -999.0, 999.0, 4, 0.01),
+        Field("offset", "Offset", 0.0, -999.0, 999.0, 4, 0.01))),
+    # --- Filtros ---
+    "fir": KindRules("Filtro FIR", 1, 1, clocked=True, fields=(
+        Field("cutoff", "Frecuencia de corte (Hz)", 10.0, 0.001, 1e6, 3, 1.0),
+        Field("taps", "Número de coeficientes", 101.0, 3.0, 4001.0, 0, 2.0),
+        Field("window", "Ventana de diseño", "hamming", choices=FIR_WINDOWS))),
 }
 
 
@@ -49,8 +89,8 @@ def default_value(kind: str) -> Optional[int]:
 
 
 def default_params(kind: str) -> Optional[dict]:
-    params = RULES[kind].default_params
-    return dict(params) if params else None
+    fields = RULES[kind].fields
+    return {f.key: f.default for f in fields} if fields else None
 
 
 def has_value(kind: str) -> bool:
@@ -58,13 +98,13 @@ def has_value(kind: str) -> bool:
 
 
 def has_params(kind: str) -> bool:
-    return RULES[kind].default_params is not None
+    return bool(RULES[kind].fields)
 
 
 def wave_formula(kind: str, p: dict) -> str:
-    """Texto legible de la función, omitiendo los parámetros estándar."""
+    """x(t) = A·sin(2π·f·t + φ) + C, omitiendo los parámetros estándar."""
     amp, freq, phase, offset = p["amplitude"], p["frequency"], p["phase"], p["offset"]
-    arg = "n" if freq == 1 else f"{freq:g}·n"
+    arg = "2π·t" if freq == 1 else f"2π·{freq:g}·t"
     if phase:
         arg += f" {'+' if phase > 0 else '−'} {abs(phase):g}"
     text = f"{kind}({arg})"
@@ -74,7 +114,26 @@ def wave_formula(kind: str, p: dict) -> str:
         text = f"{amp:g}·{text}"
     if offset:
         text += f" {'+' if offset > 0 else '−'} {abs(offset):g}"
-    return f"x[n] = {text}"
+    return f"x(t) = {text}"
+
+
+def describe(kind: str, p: dict) -> str:
+    """Texto de ayuda (tooltip) con los parámetros actuales."""
+    if kind in ("sin", "cos"):
+        return wave_formula(kind, p)
+    lines = []
+    for f in RULES[kind].fields:
+        v = p[f.key]
+        if f.choices:
+            shown = dict(f.choices).get(v, v)
+        elif f.is_text:
+            shown = str(v)
+        elif f.decimals == 0:
+            shown = str(int(round(v)))
+        else:
+            shown = f"{v:g}"
+        lines.append(f"{f.label}: {shown}")
+    return "\n".join(lines)
 
 
 @dataclass
@@ -88,12 +147,12 @@ class Node:
 Edge = tuple[int, int]  # (id_origen, id_destino)
 
 
-# --- Validación --------------------------------------------------------------------
+# --- Validación de conexiones ------------------------------------------------------
 def _creates_algebraic_loop(nodes: dict[int, Node], edges: list[Edge], source: int, target: int) -> bool:
-    """Un lazo es válido solo si contiene un retardo. La flecha s→d es «instantánea»
-    (la salida de d en n depende de la de s en n) salvo que d sea un integrador."""
+    """Un lazo es válido solo si contiene un integrador (digital o continuo): la flecha s→d
+    es «instantánea» salvo que d sea un integrador."""
     if RULES[nodes[target].kind].is_delay:
-        return False   # la nueva flecha entra en un retardo: no puede cerrar un lazo instantáneo
+        return False
     outgoing: dict[int, list[int]] = {}
     for s, d in edges:
         if not RULES[nodes[d].kind].is_delay:
@@ -112,7 +171,7 @@ def _creates_algebraic_loop(nodes: dict[int, Node], edges: list[Edge], source: i
 
 def validate_connection(nodes: dict[int, Node], edges: list[Edge], source: int, target: int) -> Optional[str]:
     """Devuelve el motivo del rechazo (texto para el usuario) o None si la conexión es válida."""
-    src, dst = nodes[source], nodes[target]
+    dst = nodes[target]
     dst_rules = RULES[dst.kind]
 
     if source == target:
@@ -129,28 +188,21 @@ def validate_connection(nodes: dict[int, Node], edges: list[Edge], source: int, 
             return f"«{dst.name}» solo acepta {plural} de entrada y ya la tiene conectada."
     if _creates_algebraic_loop(nodes, edges, source, target):
         return ("La conexión crearía un lazo sin retardo. Todo lazo de realimentación debe "
-                "pasar por un integrador digital.")
+                "pasar por un integrador (digital o continuo).")
     return None
 
 
-# --- Simulación --------------------------------------------------------------------
+# --- Estructura del diagrama (antes de simular) ------------------------------------
 @dataclass
-class Series:
-    name: str
-    values: list
-    is_output: bool          # bloque sin flechas de salida
-
-
-@dataclass
-class Evaluation:
-    samples: int = 0
-    series: list = field(default_factory=list)
-    warnings: list = field(default_factory=list)
+class Structure:
     errors: list = field(default_factory=list)
-    notes: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    order: list = field(default_factory=list)          # orden de cálculo (ids de nodo)
+    incoming: dict = field(default_factory=dict)
+    outgoing: dict = field(default_factory=dict)
 
 
-def _natural_key(text: str) -> list:
+def natural_key(text: str) -> list:
     return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", text)]
 
 
@@ -161,7 +213,7 @@ def _arity_text(rules: KindRules) -> str:
 
 
 def _schedule(nodes: dict[int, Node], incoming: dict[int, list[int]]) -> Optional[list[int]]:
-    """Orden de cálculo dentro de una misma muestra (solo cuentan las flechas instantáneas)."""
+    """Orden de cálculo dentro de un mismo instante (solo cuentan las flechas instantáneas)."""
     pending = {nid: 0 for nid in nodes}
     successors: dict[int, list[int]] = {nid: [] for nid in nodes}
     for dst, sources in incoming.items():
@@ -170,7 +222,8 @@ def _schedule(nodes: dict[int, Node], incoming: dict[int, list[int]]) -> Optiona
         for src in sources:
             pending[dst] += 1
             successors[src].append(dst)
-    ready = sorted(nid for nid, count in pending.items() if count == 0)
+    ready = sorted((nid for nid, c in pending.items() if c == 0),
+                   key=lambda i: natural_key(nodes[i].name), reverse=True)
     order: list[int] = []
     while ready:
         nid = ready.pop()
@@ -182,121 +235,33 @@ def _schedule(nodes: dict[int, Node], incoming: dict[int, list[int]]) -> Optiona
     return order if len(order) == len(nodes) else None
 
 
-def _step(node: Node, own: list, ins: list, n: int) -> float:
-    """Salida del bloque en la muestra n. `own` = sus salidas anteriores; `ins` = señales de entrada."""
-    kind = node.kind
-    if kind == "circle":
-        return float(node.value)
-    if kind in ("sin", "cos"):
-        p = node.params
-        fn = math.sin if kind == "sin" else math.cos
-        return p["amplitude"] * fn(p["frequency"] * n + p["phase"]) + p["offset"]
-    if kind == "gain":
-        return node.value * ins[0][n]
-    if kind == "sum":
-        return sum(signal[n] for signal in ins)
-    if kind == "convolution":
-        a, b = ins
-        return sum(a[k] * b[n - k] for k in range(n + 1))      # y[n] = Σ a[k]·b[n−k]
-    if kind == "integrator":
-        return 0.0 if n == 0 else own[n - 1] + ins[0][n - 1]   # y[n] = y[n−1] + x[n−1]
-    raise ValueError(kind)
-
-
-def evaluate(nodes: dict[int, Node], edges: list[Edge], samples: int = SAMPLES) -> Evaluation:
-    ev = Evaluation(samples=samples)
+def check_structure(nodes: dict[int, Node], edges: list[Edge]) -> Structure:
+    st = Structure()
     if not nodes:
-        ev.errors.append("El área de trabajo está vacía: no hay nada que ejecutar.")
-        return ev
-
-    incoming: dict[int, list[int]] = {nid: [] for nid in nodes}
-    outgoing: dict[int, list[int]] = {nid: [] for nid in nodes}
+        st.errors.append("El área de trabajo está vacía: no hay nada que ejecutar.")
+        return st
+    st.incoming = {nid: [] for nid in nodes}
+    st.outgoing = {nid: [] for nid in nodes}
     for s, d in sorted(edges):
-        outgoing[s].append(d)
-        incoming[d].append(s)
+        st.outgoing[s].append(d)
+        st.incoming[d].append(s)
 
-    by_name = sorted(nodes, key=lambda i: _natural_key(nodes[i].name))
-    for nid in by_name:
+    for nid in sorted(nodes, key=lambda i: natural_key(nodes[i].name)):
         node, rules = nodes[nid], RULES[nodes[nid].kind]
-        count = len(incoming[nid])
+        count = len(st.incoming[nid])
         if count < rules.min_inputs:
-            ev.errors.append(f"«{node.name}» necesita {_arity_text(rules)} de entrada y tiene {count}.")
+            st.errors.append(f"«{node.name}» necesita {_arity_text(rules)} de entrada y tiene {count}.")
         elif rules.max_inputs is not None and count > rules.max_inputs:
-            ev.errors.append(f"«{node.name}» recibe {count} señales y solo admite {rules.max_inputs}.")
+            st.errors.append(f"«{node.name}» recibe {count} señales y solo admite {rules.max_inputs}.")
+        if rules.is_source and not st.outgoing[nid]:
+            st.warnings.append(f"«{node.name}» no está conectada y se ignoró.")
 
     if all(RULES[n.kind].is_source for n in nodes.values()):
-        ev.errors.append("No hay ninguna operación: conecta una señal a un bloque de operación.")
+        st.errors.append("No hay ninguna operación: conecta una señal a un bloque de operación.")
 
-    order = _schedule(nodes, incoming)
+    order = _schedule(nodes, st.incoming)
     if order is None:
-        ev.errors.append("Hay un lazo sin retardo: todo lazo de realimentación debe pasar por un integrador.")
-    if ev.errors:
-        return ev
-
-    active = []
-    for nid in by_name:
-        node = nodes[nid]
-        if RULES[node.kind].is_source and not outgoing[nid]:
-            ev.warnings.append(f"«{node.name}» no está conectada y se ignoró.")
-        else:
-            active.append(nid)
-
-    out: dict[int, list[float]] = {nid: [] for nid in nodes}
-    for n in range(samples):
-        for nid in order:
-            ins = [out[i] for i in incoming[nid]]
-            out[nid].append(_step(nodes[nid], out[nid], ins, n))
-
-    sources = [i for i in active if RULES[nodes[i].kind].is_source]
-    operations = [i for i in active if not RULES[nodes[i].kind].is_source]
-    for nid in sources + operations:
-        is_output = not RULES[nodes[nid].kind].is_source and not outgoing[nid]
-        ev.series.append(Series(nodes[nid].name, out[nid], is_output))
-
-    kinds = {nodes[i].kind for i in active}
-    if kinds & {"sin", "cos"}:
-        ev.notes.append("Seno/coseno: x[n] = A·sin(ω·n + φ) + C  (ω y φ en radianes; n = índice de muestra).")
-    if "integrator" in kinds:
-        ev.notes.append("Integrador z⁻¹/(1−z⁻¹): y[n] = y[n−1] + x[n−1], condiciones iniciales = 0.")
-    if "convolution" in kinds:
-        ev.notes.append("Convolución: y[n] = Σ x₁[k]·x₂[n−k], k = 0…n (señales causales).")
-    return ev
-
-
-def _fmt(value: float) -> str:
-    if not math.isfinite(value):
-        return str(value)
-    if abs(value - round(value)) < 1e-9:
-        return str(int(round(value)))
-    return f"{value:.5f}".rstrip("0").rstrip(".")
-
-
-def format_report(ev: Evaluation) -> str:
-    """Texto que se muestra en la ventana de resultados."""
-    lines: list[str] = []
-    if ev.errors:
-        lines.append("No se pudo ejecutar:")
-        lines += [f"  • {e}" for e in ev.errors]
+        st.errors.append("Hay un lazo sin retardo: todo lazo de realimentación debe pasar por un integrador.")
     else:
-        outputs = [s.name for s in ev.series if s.is_output]
-        lines.append(f"Resultado de la ejecución  (n = 0 … {ev.samples - 1})")
-        lines.append("Salidas (*): " + (", ".join(outputs) if outputs
-                                        else "ninguna (todas las señales alimentan a otros bloques)"))
-        lines.append("")
-        labels = [s.name + (" *" if s.is_output else "") for s in ev.series]
-        cells = [[_fmt(v) for v in s.values] for s in ev.series]
-        widths = [max(len(label), *(len(c) for c in col)) for label, col in zip(labels, cells)]
-        header = "  n | " + " | ".join(label.rjust(w) for label, w in zip(labels, widths))
-        lines.append(header)
-        lines.append("-" * len(header))
-        for n in range(ev.samples):
-            row = " | ".join(col[n].rjust(w) for col, w in zip(cells, widths))
-            lines.append(f"{n:3d} | {row}")
-        if ev.notes:
-            lines.append("")
-            lines += ev.notes
-    if ev.warnings:
-        lines.append("")
-        lines.append("Advertencias:")
-        lines += [f"  • {w}" for w in ev.warnings]
-    return "\n".join(lines)
+        st.order = order
+    return st

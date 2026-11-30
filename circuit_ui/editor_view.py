@@ -1,22 +1,20 @@
-"""Área de trabajo: escena con cuadrícula, bloques movibles, flechas, zoom, desplazamiento,
-edición de valores (doble clic) y deshacer (QUndoStack)."""
+"""Área de trabajo: escena con cuadrícula, bloques movibles y girables, flechas con articulaciones,
+zoom, ajuste a la ventana (F), edición de valores (doble clic) y deshacer (QUndoStack)."""
 import math
 from typing import Optional
 
 from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QUndoStack
-from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene, QGraphicsView, QMessageBox
+from PySide6.QtWidgets import QGraphicsLineItem, QGraphicsScene, QGraphicsView, QMenu, QMessageBox
 
 from .blocks import BLOCK_SIZE, ArrowItem, BlockItem, WaypointHandle
 from .commands import (
-    AddArrowCommand, AddBlockCommand, MoveBlocksCommand, RemoveItemsCommand, SetParamsCommand,
-    SetValueCommand, SetWaypointsCommand,
+    AddArrowCommand, AddBlockCommand, MoveBlocksCommand, RemoveItemsCommand, RotateBlocksCommand,
+    SetParamsCommand, SetSignCommand, SetValueCommand, SetWaypointsCommand,
 )
-from .dialogs import ask_value, ask_wave_params
+from .dialogs import ask_params, ask_sign, ask_value
 from .placement import Point, find_free_position, snap_to_grid
-from .signal_graph import (
-    RULES, MAX_VALUE, Edge, Node, has_params, has_value, validate_connection,
-)
+from .signal_graph import RULES, MAX_VALUE, Edge, Node, has_params, has_value, validate_connection
 
 GRID_SIZE = 20                       # px entre líneas (unidades de escena)
 GRID_COLOR = QColor("#DEDEDE")
@@ -29,6 +27,8 @@ VISIBLE_MARGIN = 8
 
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
+FIT_MAX = 2.0                        # al ajustar (F), un bloque suelto no se amplía más de x2
+FIT_MARGIN = 40
 ZOOM_SPEED = 1.0015                  # factor por unidad de angleDelta (120 ≈ x1.2)
 
 
@@ -88,7 +88,8 @@ class EditorView(QGraphicsView):
         self._press_positions: dict[BlockItem, QPointF] = {}   # para detectar movimientos
         self._handle_drag = None   # (flecha, articulaciones_antes) mientras se arrastra un tirador
 
-        self.undo_stack = QUndoStack(self)   # Ctrl+Z lo conecta MainWindow
+        self.undo_stack = QUndoStack(self)   # Ctrl+Z / Ctrl+Y los conecta MainWindow
+        self.variables_provider = lambda: {}   # MainWindow lo sustituye: parámetros del proyecto
 
     # --- API pública -------------------------------------------------------------
     def add_block(self, kind: str = "circle") -> None:
@@ -101,6 +102,21 @@ class EditorView(QGraphicsView):
 
     def add_circle(self) -> None:
         self.add_block("circle")
+
+    def has_blocks(self) -> bool:
+        return bool(self._blocks())
+
+    def clear_all(self) -> None:
+        self._cancel_link()
+        self.undo_stack.clear()
+        self._scene.clear()
+        self._press_positions = {}
+        self._handle_drag = None
+
+    def select_all(self) -> None:
+        for item in self._scene.items():
+            if isinstance(item, (BlockItem, ArrowItem)):
+                item.setSelected(True)
 
     def set_connect_mode(self, enabled: bool) -> None:
         if enabled == self._connect_mode:
@@ -116,6 +132,37 @@ class EditorView(QGraphicsView):
         self.resetTransform()
         self._zoom = 1.0
 
+    def zoom_by(self, factor: float) -> None:
+        new_zoom = min(ZOOM_MAX, max(ZOOM_MIN, self._zoom * factor))
+        factor = new_zoom / self._zoom
+        if abs(factor - 1.0) > 1e-9:
+            self.scale(factor, factor)
+            self._zoom = new_zoom
+
+    def fit_to_view(self) -> None:
+        """Ajusta el zoom y el desplazamiento para que todo el diagrama quepa en la ventana (tecla F)."""
+        rect = QRectF()
+        for item in self._scene.items():
+            if isinstance(item, (BlockItem, ArrowItem)):
+                rect = rect.united(item.sceneBoundingRect())
+        if rect.isNull():
+            self.reset_zoom()
+            return
+        rect = rect.adjusted(-FIT_MARGIN, -FIT_MARGIN, FIT_MARGIN, FIT_MARGIN)
+        self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+        zoom = self.transform().m11()
+        clamped = min(FIT_MAX, max(ZOOM_MIN, zoom))
+        if abs(clamped - zoom) > 1e-9:
+            self.scale(clamped / zoom, clamped / zoom)
+            self.centerOn(rect.center())
+        self._zoom = clamped
+
+    def rotate_selected(self, delta: int) -> None:
+        """Gira los bloques seleccionados `delta` cuartos de vuelta (1 = 90° horario, −1 = antihorario)."""
+        blocks = [i for i in self._scene.selectedItems() if isinstance(i, BlockItem)]
+        if blocks:
+            self.undo_stack.push(RotateBlocksCommand(blocks, delta))
+
     def delete_selected(self) -> None:
         selected = self._scene.selectedItems()
         arrows = {i for i in selected if isinstance(i, ArrowItem)}
@@ -125,10 +172,57 @@ class EditorView(QGraphicsView):
         if blocks or arrows:
             self.undo_stack.push(RemoveItemsCommand(self._scene, blocks, list(arrows)))
 
-    def build_graph(self) -> tuple[dict[int, Node], list[Edge]]:
-        """Foto del diagrama (sin Qt) para validar y ejecutar."""
-        nodes, edges, _ids = self._snapshot()
-        return nodes, edges
+    def export_diagram(self) -> tuple[list, list]:
+        """Bloques y flechas como diccionarios simples (para guardar en CSV)."""
+        _nodes, _edges, _signs, ids = self._snapshot()
+        blocks = [{"id": ids[b], "kind": b.kind, "name": b.name, "x": b.pos().x(), "y": b.pos().y(),
+                   "rotation": b.rotation_steps, "value": b.value, "params": b.params}
+                  for b in sorted(ids, key=lambda b: ids[b])]
+        arrows = [{"source": ids[a.source], "target": ids[a.target], "sign": a.sign,
+                   "waypoints": [(p.x(), p.y()) for p in a.waypoints]}
+                  for a in self._scene.items() if isinstance(a, ArrowItem) and a.source in ids and a.target in ids]
+        return blocks, arrows
+
+    def load_diagram(self, blocks: list, arrows: list) -> list:
+        """Sustituye el diagrama por el leído de un archivo. Devuelve avisos (flechas descartadas)."""
+        self.clear_all()
+        items: dict[int, BlockItem] = {}
+        nodes: dict[int, Node] = {}
+        for b in blocks:
+            item = BlockItem(b["kind"])
+            item.set_name(b["name"])
+            if b["value"] is not None:
+                item.set_value(b["value"])
+            if b["params"] is not None:
+                item.set_params(b["params"])
+            item.set_rotation(b["rotation"])
+            item.setPos(b["x"], b["y"])
+            self._scene.addItem(item)
+            items[b["id"]] = item
+            nodes[b["id"]] = Node(b["kind"], b["name"], b["value"], b["params"])
+        warnings, edges = [], []
+        for a in arrows:
+            s_id, t_id = a["source"], a["target"]
+            if s_id not in items or t_id not in items:
+                warnings.append(f"Flecha {s_id}→{t_id}: el bloque no existe; se descartó.")
+                continue
+            error = validate_connection(nodes, edges, s_id, t_id)
+            if error is not None:
+                warnings.append(f"Flecha «{nodes[s_id].name}» → «{nodes[t_id].name}» descartada: {error}")
+                continue
+            arrow = ArrowItem(items[s_id], items[t_id], waypoints=[QPointF(x, y) for x, y in a["waypoints"]],
+                              sign=a["sign"])
+            arrow.attach()
+            self._scene.addItem(arrow)
+            edges.append((s_id, t_id))
+        self.undo_stack.clear()
+        self.fit_to_view()
+        return warnings
+
+    def build_graph(self) -> tuple[dict[int, Node], list[Edge], dict]:
+        """Foto del diagrama (sin Qt): nodos, aristas y signo de cada arista."""
+        nodes, edges, signs, _ids = self._snapshot()
+        return nodes, edges, signs
 
     # --- Ratón / teclado ---------------------------------------------------------
     def _apply_cursor(self) -> None:
@@ -142,6 +236,12 @@ class EditorView(QGraphicsView):
     def _block_at(self, pos: QPoint) -> Optional[BlockItem]:
         for item in self.items(pos):
             if isinstance(item, BlockItem):
+                return item
+        return None
+
+    def _top_item_at(self, pos: QPoint):
+        for item in self.items(pos):
+            if isinstance(item, (WaypointHandle, BlockItem, ArrowItem)):
                 return item
         return None
 
@@ -242,11 +342,7 @@ class EditorView(QGraphicsView):
         if delta == 0:
             event.ignore()
             return
-        new_zoom = min(ZOOM_MAX, max(ZOOM_MIN, self._zoom * ZOOM_SPEED ** delta))
-        factor = new_zoom / self._zoom
-        if abs(factor - 1.0) > 1e-9:
-            self.scale(factor, factor)   # el ancla bajo el ratón mantiene el punto fijo
-            self._zoom = new_zoom
+        self.zoom_by(ZOOM_SPEED ** delta)   # el ancla bajo el ratón mantiene el punto fijo
         event.accept()
 
     def keyPressEvent(self, event) -> None:
@@ -255,22 +351,55 @@ class EditorView(QGraphicsView):
             self.set_connect_mode(False)
         elif key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected()
-        elif key == Qt.Key.Key_0 and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.reset_zoom()
         else:
             super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        if self._connect_mode:
+            return
+        item = self._top_item_at(event.pos())
+        menu = QMenu(self)
+
+        def add(text, slot):
+            menu.addAction(text).triggered.connect(lambda _checked=False: slot())
+
+        if isinstance(item, BlockItem):
+            if not item.isSelected():
+                self._scene.clearSelection()
+                item.setSelected(True)
+            if has_value(item.kind) or has_params(item.kind):
+                add("Editar valores…", lambda: self._edit_block_value(item))
+                menu.addSeparator()
+            add("Girar 90° a la derecha", lambda: self.rotate_selected(1))
+            add("Girar 90° a la izquierda", lambda: self.rotate_selected(-1))
+            add("Girar 180°", lambda: self.rotate_selected(2))
+            menu.addSeparator()
+            add("Eliminar", self.delete_selected)
+        elif isinstance(item, ArrowItem):
+            self._scene.clearSelection()
+            item.setSelected(True)
+            if item.target.kind == "sum":
+                add("Cambiar signo (+ / −)", lambda: self._toggle_sign(item))
+            if item.waypoints:
+                add("Quitar articulaciones", lambda: self._clear_waypoints(item))
+            add("Eliminar", self.delete_selected)
+        else:
+            return
+        menu.exec(event.globalPos())
 
     # --- Internos ----------------------------------------------------------------
     def _blocks(self) -> list[BlockItem]:
         return [i for i in self._scene.items() if isinstance(i, BlockItem)]
 
-    def _snapshot(self) -> tuple[dict[int, Node], list[Edge], dict[BlockItem, int]]:
+    def _snapshot(self) -> tuple[dict[int, Node], list[Edge], dict, dict[BlockItem, int]]:
         blocks = sorted(self._blocks(), key=lambda b: (b.kind, b.name))
         ids = {block: index for index, block in enumerate(blocks)}
         nodes = {ids[b]: Node(b.kind, b.name, b.value, b.params) for b in blocks}
-        edges = [(ids[a.source], ids[a.target]) for a in self._scene.items()
-                 if isinstance(a, ArrowItem) and a.source in ids and a.target in ids]
-        return nodes, edges, ids
+        arrows = [a for a in self._scene.items()
+                  if isinstance(a, ArrowItem) and a.source in ids and a.target in ids]
+        edges = [(ids[a.source], ids[a.target]) for a in arrows]
+        signs = {(ids[a.source], ids[a.target]): a.sign for a in arrows}
+        return nodes, edges, signs, ids
 
     def _next_name(self, kind: str) -> str:
         base = RULES[kind].name
@@ -282,30 +411,38 @@ class EditorView(QGraphicsView):
         QMessageBox.warning(self, title, message)
 
     def _connect_blocks(self, source: BlockItem, target: BlockItem) -> None:
-        nodes, edges, ids = self._snapshot()
+        nodes, edges, _signs, ids = self._snapshot()
         error = validate_connection(nodes, edges, ids[source], ids[target])
         if error is not None:
             self._warn("Conexión no válida", error)
             return
 
-        new_factor = None
-        if target.kind == "gain":   # al conectar una señal a un triángulo se elige el factor
-            new_factor = ask_value(
-                self, "Factor de multiplicación",
-                f"Valor por el que «{target.name}» multiplica la señal (0-{MAX_VALUE}):", target.value)
-            if new_factor is None:
+        sign = 1
+        if target.kind == "sum":   # cada entrada de una suma puede sumar o restar
+            sign = ask_sign(self, source.name, target.name)
+            if sign is None:
+                return
+
+        new_params = None
+        if target.kind == "gain":   # al conectar una señal a un triángulo se elige la ganancia
+            new_params = ask_params(self, "gain", target.name, target.params, variables=self.variables_provider())
+            if new_params is None:
                 return   # canceló: no se crea la flecha
 
-        arrow = ArrowItem(source, target)
+        arrow = ArrowItem(source, target, sign=sign)
         self.undo_stack.beginMacro("Conectar bloques")   # un solo Ctrl+Z deshace factor + flecha
-        if new_factor is not None and new_factor != target.value:
-            self.undo_stack.push(SetValueCommand(target, target.value, new_factor))
+        if new_params is not None and new_params != target.params:
+            self.undo_stack.push(SetParamsCommand(target, target.params, new_params))
         self.undo_stack.push(AddArrowCommand(self._scene, arrow))
         self.undo_stack.endMacro()
 
+    def _toggle_sign(self, arrow: ArrowItem) -> None:
+        self.undo_stack.push(SetSignCommand(arrow, arrow.sign, -arrow.sign))
+
     def _edit_block_value(self, block: BlockItem) -> None:
-        if block.params is not None:   # seno / coseno
-            params = ask_wave_params(self, block.kind, block.name, block.params)
+        if block.params is not None:   # seno, pulso, integrador continuo, ADC, DAC, FIR…
+            variables = self.variables_provider() if block.kind == "gain" else None
+            params = ask_params(self, block.kind, block.name, block.params, variables=variables)
             if params is not None and params != block.params:
                 self.undo_stack.push(SetParamsCommand(block, block.params, params))
             return
@@ -316,12 +453,6 @@ class EditorView(QGraphicsView):
         value = ask_value(self, title, prompt, block.value)
         if value is not None and value != block.value:
             self.undo_stack.push(SetValueCommand(block, block.value, value))
-
-    def _top_item_at(self, pos: QPoint):
-        for item in self.items(pos):
-            if isinstance(item, (WaypointHandle, BlockItem, ArrowItem)):
-                return item
-        return None
 
     def _add_waypoint(self, arrow: ArrowItem, scene_pos: QPointF) -> None:
         snapped = QPointF(snap_to_grid(scene_pos.x(), GRID_SIZE), snap_to_grid(scene_pos.y(), GRID_SIZE))
@@ -334,6 +465,9 @@ class EditorView(QGraphicsView):
         index = arrow.handle_index(handle)
         old = [QPointF(p) for p in arrow.waypoints]
         self.undo_stack.push(SetWaypointsCommand(arrow, old, old[:index] + old[index + 1:]))
+
+    def _clear_waypoints(self, arrow: ArrowItem) -> None:
+        self.undo_stack.push(SetWaypointsCommand(arrow, list(arrow.waypoints), []))
 
     def _commit_handle_drag(self) -> None:
         """Si se arrastró un tirador, lo registra como una sola acción deshacible."""

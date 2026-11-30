@@ -93,7 +93,7 @@ class SetValueCommand(QUndoCommand):
 
 
 class SetParamsCommand(QUndoCommand):
-    """Cambia los parámetros de un seno / coseno."""
+    """Cambia los parámetros de un bloque (seno, pulso, ADC, DAC…)."""
 
     def __init__(self, block: BlockItem, old: dict, new: dict) -> None:
         super().__init__("Cambiar parámetros")
@@ -120,3 +120,33 @@ class SetWaypointsCommand(QUndoCommand):
 
     def undo(self) -> None:
         self._arrow.set_waypoints(self._old)
+
+
+class RotateBlocksCommand(QUndoCommand):
+    """Gira bloques `delta` cuartos de vuelta (positivo = horario)."""
+
+    def __init__(self, blocks: list, delta: int) -> None:
+        super().__init__("Girar bloques")
+        self._blocks, self._delta = list(blocks), delta
+
+    def redo(self) -> None:
+        for block in self._blocks:
+            block.set_rotation(block.rotation_steps + self._delta)
+
+    def undo(self) -> None:
+        for block in self._blocks:
+            block.set_rotation(block.rotation_steps - self._delta)
+
+
+class SetSignCommand(QUndoCommand):
+    """Cambia el signo (+/−) con que una flecha entra en una suma."""
+
+    def __init__(self, arrow: ArrowItem, old: int, new: int) -> None:
+        super().__init__("Cambiar signo")
+        self._arrow, self._old, self._new = arrow, old, new
+
+    def redo(self) -> None:
+        self._arrow.set_sign(self._new)
+
+    def undo(self) -> None:
+        self._arrow.set_sign(self._old)
